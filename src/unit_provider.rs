@@ -22,9 +22,9 @@
 use plugin_toolkit::anyhow::{self, Result};
 use plugin_toolkit::contract::BoxFuture;
 use plugin_toolkit::contract::unit::{
-    ActionDecl, ActionOutcome, CreateArgs, DeleteArgs, DetailArgs, ItemOutcome, ItemsOutcome,
-    KindDeclaration, ListArgs, UnitDescriptor, UnitId, UnitProvider, UpdateArgs, UpsertArgs, Verb,
-    VerbArgs, VerbDecl, VerbOutcome,
+    ActionDecl, CreateArgs, DeleteArgs, DetailArgs, ItemOutcome, ItemsOutcome, KindDeclaration,
+    ListArgs, UnitDescriptor, UnitId, UnitProvider, UpdateArgs, UpsertArgs, Verb, VerbArgs,
+    VerbDecl, VerbOutcome,
 };
 use plugin_toolkit::schemars::{JsonSchema, schema_for};
 use plugin_toolkit::serde::{Deserialize, Serialize};
@@ -59,9 +59,41 @@ pub struct StackDeployPayload {
     pub execute: bool,
 }
 
+/// Payload for the lifecycle actions on `Verb::Update`.
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(crate = "plugin_toolkit::serde", deny_unknown_fields)]
+#[schemars(crate = "plugin_toolkit::schemars")]
+pub struct StackActionPayload {
+    /// Run the action. Omitted, says what would run and changes nothing.
+    #[serde(default)]
+    pub execute: bool,
+}
+
 /// Lifecycle actions accepted on `Verb::Update` — each maps to dockge's
 /// single-arg `<op>Stack` event.
-const ACTIONS: &[&str] = &["start", "stop", "restart", "down", "update"];
+const ACTIONS: &[&str] = &["start", "stop", "restart", "down", "update", ACTION_REMOVE];
+
+/// Deletes the stack in dockge: the executable form of `delete`, whose args
+/// carry no payload for an opt-in.
+const ACTION_REMOVE: &str = "remove";
+
+/// Admin, failing closed: a request with no verified caller is refused.
+fn require_caller_admin(
+    subject: &str,
+    caller: Option<&plugin_toolkit::contract::CallerIdentity>,
+) -> Result<()> {
+    match caller {
+        Some(c) if c.role == "admin" => Ok(()),
+        Some(c) => Err(anyhow::anyhow!(
+            "{subject} requires role 'admin'; caller '{}' has '{}'",
+            c.username,
+            c.role
+        )),
+        None => Err(anyhow::anyhow!(
+            "{subject} refused: the call carries no caller identity, so admin cannot be verified"
+        )),
+    }
+}
 
 /// The requests a deploy or detail makes, all on one dockge [`Session`].
 pub(crate) trait Stacks {
@@ -219,32 +251,101 @@ impl DockgeUnitProvider {
         )))
     }
 
-    async fn do_update(&self, args: UpdateArgs) -> Result<VerbOutcome> {
-        let ep = Self::endpoint_of(&args.id.manager).to_string();
-        let op = args.action.as_str();
-        if !ACTIONS.contains(&op) {
-            return Err(anyhow::anyhow!("unknown stack update action: {op}"));
+    /// The action payload; absent or empty means a dry run.
+    fn parse_action_payload(raw: Option<&str>) -> Result<StackActionPayload> {
+        match raw.map(str::trim) {
+            None | Some("") => Ok(StackActionPayload::default()),
+            Some(raw) => {
+                serde_json::from_str(raw).map_err(|e| anyhow::anyhow!("action payload: {e}"))
+            }
         }
-        let session = make_client(&ep)?.connect().await?;
-        let acted = session.stack_action(&args.id.id, op).await;
-        session.close().await;
-        acted?;
-        Ok(VerbOutcome::Action(ActionOutcome {
-            changed: true,
-            message: format!("{op} {} on {ep}", args.id.id),
-        }))
     }
 
-    async fn do_delete(&self, args: DeleteArgs) -> Result<VerbOutcome> {
+    async fn do_update(&self, args: UpdateArgs) -> Result<VerbOutcome> {
+        Self::update(args, |ep, stack, op| async move {
+            let session = make_client(&ep)?.connect().await?;
+            let ack = if op == ACTION_REMOVE {
+                session.delete_stack(&stack).await
+            } else {
+                session.stack_action(&stack, op).await
+            };
+            session.close().await;
+            ack
+        })
+        .await
+    }
+
+    /// A lifecycle action; `act(endpoint, stack, op)` connects and runs it,
+    /// and is only called with `execute`.
+    async fn update<F, Fut>(args: UpdateArgs, act: F) -> Result<VerbOutcome>
+    where
+        F: FnOnce(String, String, &'static str) -> Fut,
+        Fut: std::future::Future<Output = Result<Value>>,
+    {
+        require_caller_admin("dockge stack update", args.caller.as_ref())?;
         let ep = Self::endpoint_of(&args.id.manager).to_string();
-        let session = make_client(&ep)?.connect().await?;
-        let deleted = session.delete_stack(&args.id.id).await;
-        session.close().await;
-        deleted?;
-        Ok(VerbOutcome::Action(ActionOutcome {
-            changed: true,
-            message: format!("deleted {} on {ep}", args.id.id),
-        }))
+        let Some(op) = ACTIONS.iter().copied().find(|a| *a == args.action) else {
+            return Err(anyhow::anyhow!(
+                "unknown stack update action: {}",
+                args.action
+            ));
+        };
+        let payload = Self::parse_action_payload(args.payload.as_deref())?;
+        let stack = args.id.id.clone();
+        let body = if payload.execute {
+            let ack = act(ep.clone(), stack.clone(), op).await?;
+            if !crate::ack_ok(&ack) {
+                return Err(anyhow::anyhow!(
+                    "dockge rejected {op} of {stack} on {ep}: {}",
+                    crate::ack_msg(&ack)
+                ));
+            }
+            json!({
+                "endpoint": ep,
+                "stack": stack,
+                "action": op,
+                "dryRun": false,
+                "changed": true,
+                "message": format!("{op} {stack} on {ep}"),
+            })
+        } else {
+            json!({
+                "endpoint": ep,
+                "stack": stack,
+                "action": op,
+                "dryRun": true,
+                "changed": false,
+                "message": format!("would {op} {stack} on {ep}"),
+                "howToExecute": "re-invoke with payload {\"execute\": true}",
+            })
+        };
+        Ok(VerbOutcome::Item(ItemOutcome::new(
+            args.id,
+            serde_json::to_string(&body).unwrap_or_default(),
+        )))
+    }
+
+    /// Never acts: delete's args carry no payload for the opt-in, so the plan
+    /// names the `remove` update action that does.
+    async fn do_delete(&self, args: DeleteArgs) -> Result<VerbOutcome> {
+        Self::delete_plan(args)
+    }
+
+    fn delete_plan(args: DeleteArgs) -> Result<VerbOutcome> {
+        require_caller_admin("dockge stack delete", args.caller.as_ref())?;
+        let ep = Self::endpoint_of(&args.id.manager).to_string();
+        let body = json!({
+            "endpoint": ep,
+            "stack": args.id.id,
+            "dryRun": true,
+            "changed": false,
+            "message": format!("would delete {} on {ep}", args.id.id),
+            "howToExecute": format!("update action={ACTION_REMOVE} with payload {{\"execute\": true}}"),
+        });
+        Ok(VerbOutcome::Item(ItemOutcome::new(
+            args.id,
+            serde_json::to_string(&body).unwrap_or_default(),
+        )))
     }
 
     /// Parse the shared deploy payload from a create/upsert args string.
@@ -337,6 +438,9 @@ impl DockgeUnitProvider {
         )))
     }
 
+    /// Not admin-checked here: orca's `CreateArgs` carries no caller yet
+    /// (orca#788), so the surface's admin gate is the only check. The deploy is
+    /// a dry run unless the payload sets `execute`.
     async fn do_create(&self, args: CreateArgs) -> Result<VerbOutcome> {
         if args.action != "deploy" {
             return Err(anyhow::anyhow!(
@@ -355,6 +459,7 @@ impl DockgeUnitProvider {
     /// Idempotent create-or-update: add the stack if absent on the endpoint,
     /// otherwise redeploy over the existing one.
     async fn do_upsert(&self, args: UpsertArgs) -> Result<VerbOutcome> {
+        require_caller_admin("dockge stack upsert", args.caller.as_ref())?;
         let p = Self::parse_deploy_payload(args.payload)?;
         let session = make_client(&p.endpoint)?.connect().await?;
         let out = Self::upsert(&session, p).await;
@@ -407,7 +512,7 @@ impl UnitProvider for DockgeUnitProvider {
                         .iter()
                         .map(|a| ActionDecl {
                             action: (*a).into(),
-                            payload_schema: None,
+                            payload_schema: Some(schema_for!(StackActionPayload)),
                             response_schema: None,
                         })
                         .collect(),
@@ -690,6 +795,204 @@ mod tests {
                 update.actions.iter().any(|a| a.action == *want),
                 "missing action {want}"
             );
+        }
+    }
+
+    #[test]
+    fn lifecycle_actions_default_to_a_dry_run() {
+        for raw in [None, Some(""), Some("{}"), Some("{\"execute\": false}")] {
+            assert!(
+                !DockgeUnitProvider::parse_action_payload(raw)
+                    .unwrap()
+                    .execute,
+                "{raw:?}"
+            );
+        }
+        assert!(
+            DockgeUnitProvider::parse_action_payload(Some("{\"execute\": true}"))
+                .unwrap()
+                .execute
+        );
+        assert!(DockgeUnitProvider::parse_action_payload(Some("nope")).is_err());
+        assert!(
+            DockgeUnitProvider::parse_action_payload(Some("{\"exectue\": true}")).is_err(),
+            "a misspelled opt-in is refused, not read as a dry run"
+        );
+    }
+
+    fn caller(role: &str) -> plugin_toolkit::contract::CallerIdentity {
+        plugin_toolkit::contract::CallerIdentity {
+            user_id: "u".into(),
+            username: "op".into(),
+            role: role.into(),
+            can_mutate: true,
+        }
+    }
+
+    fn update_args(action: &str, payload: Option<&str>) -> UpdateArgs {
+        let mut args: UpdateArgs = serde_json::from_value(json!({
+            "id": DockgeUnitProvider::unit_id("baldur", "media"),
+            "action": action,
+            "payload": payload,
+        }))
+        .unwrap();
+        args.caller = Some(caller("admin"));
+        args
+    }
+
+    fn body(out: VerbOutcome) -> Value {
+        let VerbOutcome::Item(item) = out else {
+            panic!("update returns an item");
+        };
+        serde_json::from_str(&item.payload).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_update_never_connects() {
+        let connected = std::cell::Cell::new(false);
+        for payload in [None, Some("{}"), Some("{\"execute\": false}")] {
+            let out = DockgeUnitProvider::update(update_args("down", payload), |_, _, _| {
+                connected.set(true);
+                async { Ok(json!({ "ok": true })) }
+            })
+            .await
+            .unwrap();
+            let b = body(out);
+            assert_eq!(b["dryRun"], true);
+            assert_eq!(b["changed"], false);
+            assert_eq!(b["message"], "would down media on baldur");
+        }
+        assert!(!connected.get(), "no client without execute");
+    }
+
+    #[tokio::test]
+    async fn an_executed_update_acts_once_and_checks_the_ack() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let out = DockgeUnitProvider::update(
+            update_args("restart", Some("{\"execute\": true}")),
+            |ep, stack, op| {
+                calls.borrow_mut().push(format!("{op} {stack} on {ep}"));
+                async { Ok(json!({ "ok": true })) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(body(out)["dryRun"], false);
+        assert_eq!(*calls.borrow(), ["restart media on baldur"]);
+
+        let err = DockgeUnitProvider::update(
+            update_args("stop", Some("{\"execute\": true}")),
+            |_, _, _| async { Ok(json!({ "ok": false, "msg": "busy" })) },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("rejected stop of media on baldur: busy"),
+            "{err}"
+        );
+        assert!(
+            DockgeUnitProvider::update(update_args("explode", None), |_, _, _| async {
+                Ok(Value::Null)
+            })
+            .await
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn lifecycle_actions_declare_the_execute_payload() {
+        let decls = DockgeUnitProvider::new().declarations();
+        let update = decls[0]
+            .verbs
+            .iter()
+            .find(|v| v.verb == Verb::Update)
+            .unwrap();
+        let schema = update.actions[0].payload_schema.as_ref().unwrap();
+        assert!(
+            schema.pointer("/properties/execute").is_some(),
+            "{schema:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_refuses_a_missing_or_non_admin_caller_before_parsing() {
+        let connected = std::cell::Cell::new(false);
+        for who in [None, Some(caller("member")), Some(caller("user"))] {
+            let mut args = update_args("down", Some("not json"));
+            args.caller = who;
+            let err = DockgeUnitProvider::update(args, |_, _, _| {
+                connected.set(true);
+                async { Ok(json!({ "ok": true })) }
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("no caller identity") || err.contains("requires role 'admin'"),
+                "refused before the payload is read: {err}"
+            );
+        }
+        assert!(!connected.get());
+    }
+
+    #[tokio::test]
+    async fn remove_deletes_only_with_the_opt_in() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let plan = DockgeUnitProvider::update(update_args(ACTION_REMOVE, None), |_, _, op| {
+            calls.borrow_mut().push(op);
+            async { Ok(json!({ "ok": true })) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(body(plan)["dryRun"], true);
+        DockgeUnitProvider::update(
+            update_args(ACTION_REMOVE, Some("{\"execute\": true}")),
+            |_, _, op| {
+                calls.borrow_mut().push(op);
+                async { Ok(json!({ "ok": true })) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(*calls.borrow(), [ACTION_REMOVE]);
+    }
+
+    #[test]
+    fn delete_only_plans_and_needs_an_admin_caller() {
+        let args = |who| DeleteArgs {
+            id: DockgeUnitProvider::unit_id("baldur", "media"),
+            caller: who,
+        };
+        let b = body(DockgeUnitProvider::delete_plan(args(Some(caller("admin")))).unwrap());
+        assert_eq!(b["dryRun"], true);
+        assert!(
+            b["howToExecute"]
+                .as_str()
+                .unwrap()
+                .contains("action=remove")
+        );
+        for who in [None, Some(caller("user"))] {
+            assert!(DockgeUnitProvider::delete_plan(args(who)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn upsert_needs_an_admin_caller() {
+        for who in [None, Some(caller("member"))] {
+            let mut args: UpsertArgs = serde_json::from_value(json!({
+                "id": DockgeUnitProvider::unit_id("baldur", "media"),
+                "action": "set",
+                "payload": "{}",
+            }))
+            .unwrap();
+            args.caller = who;
+            let err = DockgeUnitProvider::new()
+                .do_upsert(args)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("admin"), "{err}");
         }
     }
 }

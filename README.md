@@ -75,9 +75,21 @@ Every compose **stack** on every registered instance is surfaced as a `stack` **
 | `update` | `restart` | restart the stack |
 | `update` | `down` | tear the stack down |
 | `update` | `update` | pull + redeploy the stack |
-| `delete` | — | remove the stack |
+| `update` | `remove` | delete the stack in dockge |
+| `delete` | — | plan the stack's removal (apply with `update` `remove`) |
 | `create` | `deploy` | register + deploy a new stack (`deployStack`, add-only) |
 | `upsert` | `set` | deploy the stack, adding it if absent else redeploying |
+
+The `update` actions are dry runs by default: without `{"execute": true}` as
+the payload they report what would run (`"dryRun": true`) and never connect
+to dockge. Unknown payload fields are refused, so a misspelled opt-in fails
+instead of silently dry-running. With `execute`, a rejection from dockge is
+returned as an error. `update`, `delete` and `upsert` require an admin
+caller and refuse a request that carries none, before reading the payload.
+`delete` only plans, since its args carry no payload for the opt-in; apply
+it with `update` action `remove` and `{"execute": true}`. `create` cannot
+check the caller itself (orca's `CreateArgs` carries none) and relies on the
+surface's admin gate; it is a dry run unless the payload sets `execute`.
 
 `create` and `upsert` merge orca's ownership labels (`orca.managed`,
 `orca.owner=dockge`, `orca.stack`, `orca.service`, `orca.unit`, `orca.mount`)
