@@ -10,12 +10,18 @@
 //! Containers are always labeled. Labels on an existing volume or network
 //! cannot change, and compose asks to recreate one whose declared labels
 //! differ: a volume loses its data, and a network shared with another
-//! project leaves the stack down. The plugin cannot see the engine, so the
-//! stack's previously deployed compose stands in for it: a volume or network
+//! project leaves the stack down. For a stack dockge already has, its
+//! previously deployed compose stands in for the engine: a volume or network
 //! it already declared keeps the orca labels it had (none if it had none),
-//! and only new ones are labeled. When that compose cannot be read, every
-//! declared volume and network is treated as existing and unlabeled. One with
-//! an explicit `name:` may be shared outside the stack and is never labeled.
+//! and only new ones are labeled. When that previous compose cannot be read,
+//! every declared volume and network is treated as existing and unlabeled.
+//!
+//! For a stack new to dockge, the engine's volumes and networks are consulted
+//! when they can be ([`Previous::Checked`]): one that already exists is
+//! treated as unowned and left unlabeled.
+//!
+//! A volume or network with an explicit `name:` may be shared outside the
+//! stack and is never labeled.
 //!
 //! Anonymous volumes cannot carry labels. On a new stack each is converted to
 //! a named volume `<project>_<service>_<path-slug>`, as the docker plugin
@@ -56,12 +62,23 @@ pub fn slug(path: &str) -> String {
 /// What the stack looked like before this deploy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Previous<'a> {
-    /// The stack does not exist yet.
+    /// The stack does not exist yet; the engine was not asked.
     New,
+    /// The stack does not exist yet; these volumes and networks already
+    /// exist in the engine.
+    Checked(&'a EngineResources),
     /// The stack exists but its compose could not be read.
     Unknown,
     /// The stack's currently deployed compose and `.env`.
     Compose { yaml: &'a str, env: &'a str },
+}
+
+/// Volume and network names present in the docker engine, as the engine
+/// names them (`<project>_<key>` for compose defaults).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EngineResources {
+    pub volumes: BTreeSet<String>,
+    pub networks: BTreeSet<String>,
 }
 
 /// The env files dockge hands compose, `--env-file ../global.env --env-file
@@ -330,12 +347,18 @@ fn set_labels(
 enum Prior {
     Absent,
     Unlabeled,
+    /// New to the stack but already in the engine: not ours to label.
+    InEngine,
     Managed(BTreeMap<String, String>),
 }
 
 /// The previous deploy, as far as it tells which volumes and networks exist.
 enum Before {
-    New,
+    /// `engine`: what the engine already holds, when it was asked.
+    New {
+        engine: Option<EngineResources>,
+        project: String,
+    },
     Unknown,
     Compose(Value),
 }
@@ -353,7 +376,18 @@ impl Before {
         notes: &mut Vec<String>,
     ) -> Self {
         let (yaml, env) = match previous {
-            Previous::New => return Before::New,
+            Previous::New => {
+                return Before::New {
+                    engine: None,
+                    project: project.to_owned(),
+                };
+            }
+            Previous::Checked(r) => {
+                return Before::New {
+                    engine: Some(r.clone()),
+                    project: project.to_owned(),
+                };
+            }
             Previous::Unknown => return Before::Unknown,
             Previous::Compose { yaml, env } => (yaml, env),
         };
@@ -370,15 +404,54 @@ impl Before {
                 notes.push(format!(
                     "the compose project changes from '{p}' to '{project}'; compose creates every volume and network anew, and the old project's containers keep running and can clash with the new ones on ports or container_name"
                 ));
-                Before::New
+                Before::New {
+                    engine: None,
+                    project: project.to_owned(),
+                }
             }
             Err(_) => Before::Unknown,
         }
     }
 
+    fn is_new(&self) -> bool {
+        matches!(self, Before::New { .. })
+    }
+
+    /// Whether the engine was asked, so a resource it lacks is known new.
+    fn verified(&self) -> bool {
+        matches!(
+            self,
+            Before::New {
+                engine: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// `name` exists in the engine's `section` (`volumes` or `networks`).
+    fn in_engine(&self, section: &str, name: &str) -> bool {
+        let Before::New {
+            engine: Some(e), ..
+        } = self
+        else {
+            return false;
+        };
+        match section {
+            "volumes" => e.volumes.contains(name),
+            "networks" => e.networks.contains(name),
+            _ => false,
+        }
+    }
+
     fn prior(&self, section: &str, key: &str) -> Prior {
         let doc = match self {
-            Before::New => return Prior::Absent,
+            Before::New { project, .. } => {
+                return if self.in_engine(section, &format!("{project}_{key}")) {
+                    Prior::InEngine
+                } else {
+                    Prior::Absent
+                };
+            }
             Before::Unknown => return Prior::Unlabeled,
             Before::Compose(doc) => doc,
         };
@@ -405,6 +478,8 @@ impl Before {
         }
     }
 }
+
+const IN_ENGINE: &str = "already exists in the engine, outside this stack's deploys; treated as unowned and not labeled";
 
 fn parse(yaml: &str) -> Result<Value> {
     serde_yaml::from_str(yaml).context("compose YAML does not parse")
@@ -748,7 +823,7 @@ pub fn label(
         .collect();
     for (svc, i, target, replicas) in anonymous {
         let what = format!("service '{svc}' anonymous volume at {target}");
-        if !matches!(before, Before::New) {
+        if !before.is_new() {
             e.skip(
                 &what,
                 "cannot carry labels; not converted on an existing stack (it would mount a new, empty volume)",
@@ -764,6 +839,13 @@ pub fn label(
         }
         let volume = format!("{svc}_{}", slug(&target));
         let name = format!("{project}_{volume}");
+        if before.in_engine("volumes", &name) {
+            e.skip(
+                &what,
+                &format!("not converted: volume {name} already exists in the engine (it may hold stale data)"),
+            );
+            continue;
+        }
         if taken.contains(&volume) || engine_names.contains(&name) {
             e.skip(
                 &what,
@@ -782,7 +864,9 @@ pub fn label(
             e.add("volumes", &volume, body)?;
             e.convert(&svc, i, &volume, &target)
         }) {
-            assumed_new.push(format!("volume '{volume}'"));
+            if !before.verified() {
+                assumed_new.push(format!("volume '{volume}'"));
+            }
             taken.insert(volume);
             engine_names.insert(name);
         }
@@ -811,8 +895,11 @@ pub fn label(
         match before.prior("volumes", key) {
             Prior::Absent => {
                 e.label("volumes", key, &wanted.to_map(), &resource);
-                assumed_new.push(resource);
+                if !before.verified() {
+                    assumed_new.push(resource);
+                }
             }
+            Prior::InEngine => e.skip(&resource, IN_ENGINE),
             Prior::Managed(have) => e.label("volumes", key, &have, &resource),
             Prior::Unlabeled => e.skip(
                 &resource,
@@ -850,10 +937,16 @@ pub fn label(
         }
         let labels = match before.prior("networks", &key) {
             Prior::Absent => {
-                assumed_new.push(what.clone());
+                if !before.verified() {
+                    assumed_new.push(what.clone());
+                }
                 Labels::for_(OWNER_DOCKGE, &project, None, Some(stack)).to_map()
             }
             Prior::Managed(have) => have,
+            Prior::InEngine => {
+                e.skip(&what, IN_ENGINE);
+                continue;
+            }
             Prior::Unlabeled => {
                 e.skip(
                     &what,
@@ -1703,5 +1796,64 @@ mod tests {
     fn diff_marks_added_and_removed_lines() {
         assert_eq!(diff("a\nb\n", "a\nb\n"), "");
         assert_eq!(diff("a\nb\nc\n", "a\nx\nc\n"), " a\n-b\n+x\n c\n");
+    }
+
+    fn engine(volumes: &[&str], networks: &[&str]) -> EngineResources {
+        EngineResources {
+            volumes: volumes.iter().map(|s| s.to_string()).collect(),
+            networks: networks.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn checked_new_stack_leaves_engine_resources_unlabeled() {
+        let yaml = "services:\n  app:\n    image: x\n    volumes:\n      - data:/data\n      - logs:/logs\nvolumes:\n  data:\n  logs:\n";
+        let e = engine(&["media_data"], &["media_default"]);
+        let l = label(yaml, "media", Previous::Checked(&e), env("")).unwrap();
+        let v: Value = serde_yaml::from_str(&l.yaml).unwrap();
+        assert!(
+            v["volumes"]["data"].get("labels").is_none(),
+            "pre-existing volume"
+        );
+        assert_eq!(v["volumes"]["logs"]["labels"][STACK], "media");
+        assert!(
+            v.get("networks").is_none(),
+            "pre-existing default network is not added"
+        );
+        assert_eq!(l.unlabeled, ["volume 'data'", "network 'default'"]);
+        assert!(
+            l.assumed_new.is_empty(),
+            "the engine was asked: {:?}",
+            l.assumed_new
+        );
+        assert_eq!(
+            v["services"]["app"]["labels"][STACK], "media",
+            "containers always labeled"
+        );
+    }
+
+    #[test]
+    fn checked_new_stack_does_not_convert_onto_a_leftover_volume() {
+        let yaml = "services:\n  app:\n    image: x\n    network_mode: none\n    volumes:\n      - /cache\n";
+        let e = engine(&["media_app_cache"], &[]);
+        let l = label(yaml, "media", Previous::Checked(&e), env("")).unwrap();
+        let v: Value = serde_yaml::from_str(&l.yaml).unwrap();
+        assert_eq!(v["services"]["app"]["volumes"][0], "/cache");
+        assert!(
+            l.notes.iter().any(|n| n.contains("stale data")),
+            "{:?}",
+            l.notes
+        );
+    }
+
+    #[test]
+    fn checked_with_an_empty_engine_labels_like_new_without_assuming() {
+        let yaml = "services:\n  app:\n    image: x\n    volumes:\n      - data:/data\nvolumes:\n  data:\n";
+        let e = EngineResources::default();
+        let checked = label(yaml, "media", Previous::Checked(&e), env("")).unwrap();
+        let new = label(yaml, "media", Previous::New, env("")).unwrap();
+        assert_eq!(checked.yaml, new.yaml);
+        assert!(checked.assumed_new.is_empty());
+        assert!(!new.assumed_new.is_empty());
     }
 }

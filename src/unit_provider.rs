@@ -277,8 +277,7 @@ impl DockgeUnitProvider {
     }
 
     /// `labeled.notes`, plus the engine state the labels on volumes and
-    /// networks new to the stack assume: the plugin cannot see whether they
-    /// exist.
+    /// networks new to the stack assume when the engine could not be asked.
     fn dry_run_notes(labeled: &Labeled) -> Vec<String> {
         let mut notes = labeled.notes.clone();
         notes.extend(labeled.assumed_new.iter().map(|r| {
@@ -295,9 +294,12 @@ impl DockgeUnitProvider {
         p: StackDeployPayload,
         is_add: bool,
         previous: Previous<'_>,
+        mut notes: Vec<String>,
     ) -> Result<VerbOutcome> {
         let global = s.global_env().await.map_err(|e| format!("{e:#}"));
-        let labeled = Self::prepare(&p, previous, global.as_deref().map_err(String::as_str))?;
+        let mut labeled = Self::prepare(&p, previous, global.as_deref().map_err(String::as_str))?;
+        notes.append(&mut labeled.notes);
+        labeled.notes = notes;
         let body = if p.execute {
             let ack = s
                 .deploy_stack(&p.name, &labeled.yaml, &p.compose_env, is_add)
@@ -337,6 +339,19 @@ impl DockgeUnitProvider {
         )))
     }
 
+    /// Deploy `p` as a stack new to dockge, first asking the engine which of
+    /// its volumes and networks already exist.
+    async fn deploy_new(
+        s: &impl Stacks,
+        engine: &impl crate::engine::EngineView,
+        p: StackDeployPayload,
+    ) -> Result<VerbOutcome> {
+        let mut notes = Vec::new();
+        let found = crate::engine::lookup(engine, &p.endpoint, &mut notes).await;
+        let previous = found.as_ref().map_or(Previous::New, Previous::Checked);
+        Self::deploy(s, p, true, previous, notes).await
+    }
+
     async fn do_create(&self, args: CreateArgs) -> Result<VerbOutcome> {
         if args.action != "deploy" {
             return Err(anyhow::anyhow!(
@@ -347,7 +362,7 @@ impl DockgeUnitProvider {
         let p = Self::parse_deploy_payload(args.payload)?;
         let session = make_client(&p.endpoint)?.connect().await?;
         // Create is add-only: dockge rejects deploying over an existing stack.
-        let out = Self::deploy(&session, p, true, Previous::New).await;
+        let out = Self::deploy_new(&session, &crate::engine::OrcaToolEngine, p).await;
         session.close().await;
         out
     }
@@ -369,7 +384,7 @@ impl DockgeUnitProvider {
             .as_object()
             .is_some_and(|o| o.contains_key(&p.name));
         if !exists {
-            return Self::deploy(s, p, true, Previous::New).await;
+            return Self::deploy_new(s, &crate::engine::OrcaToolEngine, p).await;
         }
         let current = s.get_stack(&p.name).await.ok();
         let field = |k: &str| {
@@ -385,7 +400,7 @@ impl DockgeUnitProvider {
             },
             None => Previous::Unknown,
         };
-        Self::deploy(s, p, false, previous).await
+        Self::deploy(s, p, false, previous, Vec::new()).await
     }
 }
 
@@ -542,6 +557,21 @@ mod tests {
     }
 
     #[test]
+    fn a_checked_new_stack_assumes_nothing_and_skips_what_exists() {
+        let p = payload(
+            "services:\n  app:\n    image: x\n    volumes:\n      - data:/data\nvolumes:\n  data:\n",
+        );
+        let engine = crate::ownership::EngineResources {
+            volumes: ["media_data".to_string()].into(),
+            networks: Default::default(),
+        };
+        let l = DockgeUnitProvider::prepare(&p, Previous::Checked(&engine), Ok("")).unwrap();
+        let notes = DockgeUnitProvider::dry_run_notes(&l);
+        assert!(!notes.iter().any(|n| n.contains("assuming")), "{notes:?}");
+        assert_eq!(l.unlabeled, ["volume 'data'"]);
+    }
+
+    #[test]
     fn prepare_takes_the_project_from_compose_env() {
         let mut p = payload("name: other\nservices:\n  app:\n    image: x\n");
         p.compose_env = "TZ=UTC\nCOMPOSE_PROJECT_NAME=tv\n".into();
@@ -657,10 +687,48 @@ mod tests {
     #[tokio::test]
     async fn a_dry_run_deploy_never_sends_the_compose() {
         let s = Recorder::default();
-        DockgeUnitProvider::deploy(&s, payload(COMPOSE), true, Previous::New)
+        DockgeUnitProvider::deploy(&s, payload(COMPOSE), true, Previous::New, Vec::new())
             .await
             .unwrap();
         assert_eq!(s.calls(), ["getSettings"]);
+    }
+
+    fn dry_run_notes_of(out: VerbOutcome) -> Value {
+        let VerbOutcome::Item(item) = out else {
+            panic!("deploy returns an item");
+        };
+        serde_json::from_str::<Value>(&item.payload).unwrap()["notes"].clone()
+    }
+
+    #[tokio::test]
+    async fn a_new_stack_consults_the_engine_before_labelling() {
+        use crate::engine::tests::FakeEngine;
+        let yaml = "services:\n  app:\n    image: x\n    volumes:\n      - data:/data\nvolumes:\n  data:\n";
+        let s = Recorder::default();
+        let engine = FakeEngine(Ok(Some(crate::ownership::EngineResources {
+            volumes: ["media_data".to_string()].into(),
+            networks: Default::default(),
+        })));
+        let notes = dry_run_notes_of(
+            DockgeUnitProvider::deploy_new(&s, &engine, payload(yaml))
+                .await
+                .unwrap(),
+        );
+        let text = notes.to_string();
+        assert!(text.contains("already exists in the engine"), "{text}");
+        assert!(!text.contains("assuming"), "{text}");
+
+        let notes = dry_run_notes_of(
+            DockgeUnitProvider::deploy_new(&s, &crate::engine::OrcaToolEngine, payload(yaml))
+                .await
+                .unwrap(),
+        );
+        let text = notes.to_string();
+        assert!(
+            text.contains("assuming it does not already exist"),
+            "{text}"
+        );
+        assert!(!text.contains("orca#794"), "{text}");
     }
 
     #[tokio::test]

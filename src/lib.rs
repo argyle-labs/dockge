@@ -22,6 +22,7 @@
 #![allow(clippy::disallowed_types)]
 
 pub mod compose_mounts;
+pub mod engine;
 pub mod labels;
 pub mod ownership;
 pub mod tools;
