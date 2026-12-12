@@ -1,0 +1,3 @@
+[size-check]
+size-pct = 20
+reason = "orca-plugin-toolkit 0.2.8 wire handshake (tool ids, required frame fields) grows the binary 9.03 MiB to 10.36 MiB (+14.8%) against the v0.1.2 baseline. Remove once a release containing this becomes the baseline."
