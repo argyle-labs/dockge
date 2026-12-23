@@ -23,5 +23,5 @@ fn main() -> plugin_toolkit::anyhow::Result<()> {
         .unit(dockge::unit_provider::DockgeUnitProvider::new())
         .topology(dockge::topology::DockgeTopology)
         .service(dockge::DockgeBackend::new("dockge"))
-        .serve(&plugin_toolkit::tool_registry::INVENTORY_DISPATCHER)
+        .serve()
 }
