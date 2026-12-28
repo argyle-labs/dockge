@@ -18,7 +18,6 @@ use dockge as _;
 
 fn main() -> plugin_toolkit::anyhow::Result<()> {
     Plugin::named("dockge")
-        .version(env!("CARGO_PKG_VERSION"))
         .tools(["dockge."])
         .unit(dockge::unit_provider::DockgeUnitProvider::new())
         .topology(dockge::topology::DockgeTopology)
