@@ -1,29 +1,15 @@
-//! Minimal line edits to block-style YAML text, so the comments, anchors and
-//! quoting an operator wrote survive. Re-serializing a parsed document would
-//! drop comments, expand anchors, and unquote strings like `'1_000'` that
-//! compose then reads as numbers.
-//!
-//! Only block style is edited. Anything this cannot place unambiguously
-//! (flow style, anchors or aliases on an edited node, block scalars) is
-//! refused with a reason. Callers re-parse the result and compare it with the
-//! document they intended, so a misplaced edit is caught, never deployed.
-
 use std::collections::BTreeMap;
 
 use plugin_toolkit::serde_json;
 use serde_yaml::{Mapping, Value};
 
-/// Why an edit was refused.
 pub type Refusal = String;
 
 #[derive(Debug, Clone)]
 pub struct Text {
     lines: Vec<String>,
-    /// Non-blank lines inside a block scalar: text, even when they look like
-    /// a comment or a key.
     body: Vec<bool>,
     trailing_newline: bool,
-    /// Indent step for new nested lines, taken from the `services` block.
     unit: usize,
 }
 
@@ -49,8 +35,6 @@ fn sp(n: usize) -> String {
     " ".repeat(n)
 }
 
-/// `rest` with a trailing ` # comment` removed. Quoted values are returned
-/// whole; callers only inspect unquoted ones.
 fn strip_comment(rest: &str) -> &str {
     if rest.starts_with('#') {
         return "";
@@ -65,8 +49,6 @@ fn strip_comment(rest: &str) -> &str {
         .trim_end()
 }
 
-/// `(key, rest)` of a block mapping entry; `rest` is the value text on the
-/// key's line, comment removed.
 fn entry(text: &str) -> Option<(String, String)> {
     let t = text.trim_start();
     if t.is_empty() || is_item(t) || t.starts_with(['#', '?', '{', '[', '&', '*', '!', '|', '>']) {
@@ -92,14 +74,11 @@ fn entry(text: &str) -> Option<(String, String)> {
     Some((key, strip_comment(rest.trim()).to_string()))
 }
 
-/// The text after an item's dash.
 fn after_dash(l: &str) -> &str {
     let t = l.trim_start();
     t.strip_prefix('-').unwrap_or(t)
 }
 
-/// The column a block scalar starting on `l` must be indented past, or
-/// `None` when `l` does not start one.
 fn scalar_header(l: &str) -> Option<usize> {
     let mut pos = indent(l);
     let mut col = pos;
@@ -159,7 +138,6 @@ fn describe(rest: &str) -> Refusal {
     }
 }
 
-/// A key as written: plain when it cannot read as anything but a string.
 pub fn key(k: &str) -> String {
     let plain = k.starts_with(|c: char| c.is_ascii_alphabetic())
         && k.chars()
@@ -171,12 +149,10 @@ pub fn key(k: &str) -> String {
     if plain { k.to_string() } else { quote(k) }
 }
 
-/// A double-quoted string scalar; JSON escapes are valid YAML.
 pub fn quote(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_default()
 }
 
-/// Block lines for `m` at column `col`. Strings are quoted.
 pub fn render_map(m: &Mapping, col: usize, unit: usize) -> Vec<String> {
     let mut out = Vec::new();
     for (k, v) in m {
@@ -242,8 +218,6 @@ impl Text {
         s
     }
 
-    /// `Err` unless the rendered text parses to `doc`; an edit is only kept
-    /// when it does.
     pub fn reads_back_as(&self, doc: &Value) -> Result<(), Refusal> {
         let text = self.render();
         #[cfg(test)]
@@ -258,7 +232,6 @@ impl Text {
         self.body[i] || is_content(&self.lines[i])
     }
 
-    /// A `---` or `%` directive line before the root mapping.
     fn is_header(&self, i: usize) -> bool {
         let l = &self.lines[i];
         (l.starts_with("---") || is_directive(l))
@@ -270,7 +243,6 @@ impl Text {
         self.body = scan_body(&self.lines);
     }
 
-    /// Last line of the node starting at line `at`.
     fn end(&self, at: usize) -> usize {
         let k = indent(&self.lines[at]);
         let key_line = !is_item(&self.lines[at]);
@@ -292,7 +264,6 @@ impl Text {
         end
     }
 
-    /// Indent and lines of the direct children of `node` (`None` = root).
     fn kids(&self, node: Option<usize>) -> Option<(usize, Vec<usize>)> {
         let (start, stop) = match node {
             None => (0, self.lines.len()),
@@ -316,7 +287,6 @@ impl Text {
         })
     }
 
-    /// The line of the node at `keys` from the root.
     pub fn path(&self, keys: &[&str]) -> Result<usize, Refusal> {
         let mut node = None;
         for k in keys {
@@ -332,8 +302,6 @@ impl Text {
         entry(&self.lines[at]).map(|(_, r)| r).unwrap_or_default()
     }
 
-    /// Make the key line `at` ready for block children: an empty `{}` or
-    /// `null` value is dropped; anything else is refused.
     fn open(&mut self, at: usize) -> Result<(), Refusal> {
         let (k, rest) = entry(&self.lines[at]).ok_or("it is not a mapping entry")?;
         match rest.as_str() {
@@ -356,9 +324,6 @@ impl Text {
         self.splice(at..at, lines);
     }
 
-    /// Set `wanted` in the `labels` of the node at `at`. `current` is its own
-    /// labels, `None` when it has no `labels` key; `seed` is then written
-    /// first (labels a `<<` merge key would have given it).
     pub fn set_labels(
         &mut self,
         at: usize,
@@ -419,8 +384,6 @@ impl Text {
         Ok(())
     }
 
-    /// Append `key:` with `body` under root section `section`, creating the
-    /// section when absent.
     pub fn add_entry(&mut self, section: &str, k: &str, body: &Mapping) -> Result<(), Refusal> {
         let sec = match self.find(None, section) {
             Some(l) => {
@@ -445,7 +408,6 @@ impl Text {
         Ok(())
     }
 
-    /// The line of item `i` of the block sequence `k` under the node at `at`.
     pub fn seq_item(&self, at: usize, k: &str, i: usize) -> Result<usize, Refusal> {
         let l = self
             .find(Some(at), k)
@@ -465,7 +427,6 @@ impl Text {
             .ok_or_else(|| format!("'{k}' item {i} not found"))
     }
 
-    /// Replace a one-line item with `lines`.
     pub fn replace_item(&mut self, item: usize, lines: Vec<String>) -> Result<(), Refusal> {
         let rest = after_dash(&self.lines[item]).trim_start();
         if self.end(item) != item || rest.starts_with(['&', '*', '{', '[', '|', '>', '!']) {
@@ -479,7 +440,6 @@ impl Text {
         indent(&self.lines[item])
     }
 
-    /// Column of the keys of the block mapping that item `item` holds.
     fn item_col(&self, item: usize) -> Option<usize> {
         let l = &self.lines[item];
         let after = &l[indent(l) + 1..];
@@ -494,7 +454,6 @@ impl Text {
         entry(t).map(|_| indent(l) + 1 + after.len() - t.len())
     }
 
-    /// The line of key `k` in the mapping item `item`.
     fn item_key(&self, item: usize, k: &str) -> Option<usize> {
         let col = self.item_col(item)?;
         (item..=self.end(item)).find(|&j| {
@@ -510,7 +469,6 @@ impl Text {
         })
     }
 
-    /// Append `lines` (relative indent 0) to the mapping item `item`.
     pub fn item_append(&mut self, item: usize, lines: &[String]) -> Result<(), Refusal> {
         let col = self
             .item_col(item)
@@ -520,8 +478,6 @@ impl Text {
         Ok(())
     }
 
-    /// Append `lines` (relative indent 0) to the mapping under key `k` of the
-    /// mapping item `item`.
     pub fn item_child_append(
         &mut self,
         item: usize,
@@ -542,8 +498,6 @@ impl Text {
     }
 }
 
-/// Forces [`Text::reads_back_as`] to fail, so tests reach the fallback that
-/// a misplaced edit takes.
 #[cfg(test)]
 pub(crate) mod sabotage {
     use std::cell::RefCell;
@@ -552,7 +506,6 @@ pub(crate) mod sabotage {
         static WHEN: RefCell<Option<String>> = const { RefCell::new(None) };
     }
 
-    /// Fail read-back of any text containing `when`, on this thread.
     pub fn arm(when: Option<&str>) {
         WHEN.with(|w| *w.borrow_mut() = when.map(str::to_string));
     }
@@ -565,7 +518,6 @@ pub(crate) mod sabotage {
     }
 }
 
-/// The label key of a list-form label item (`k=v`).
 fn list_label_key(item: &str) -> Option<String> {
     let s: String = serde_yaml::from_str(strip_comment(item.trim())).ok()?;
     Some(s.split_once('=').map_or(s.as_str(), |(k, _)| k).to_string())

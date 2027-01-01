@@ -1,18 +1,3 @@
-//! Env-gated live integration test against a real dockge instance.
-//!
-//! Skipped unless `DOCKGE_TEST_URL` is set (so CI stays green with no live
-//! dockge). Point it at any reachable dockge instance:
-//!
-//! ```sh
-//! DOCKGE_TEST_URL=wss://dockge.example:5001 \
-//! DOCKGE_TEST_USER=admin \
-//! DOCKGE_TEST_PASS=… \
-//! DOCKGE_TEST_INSECURE=1 \
-//!   cargo test -p dockge --test live_dockge -- --nocapture
-//! ```
-//!
-//! Never commit real addresses/creds — they flow only through these env vars.
-
 use dockge::{Client, Config};
 
 fn env(key: &str) -> Option<String> {
@@ -55,14 +40,10 @@ async fn lists_stacks_against_live_dockge() {
         .expect("global_env against live dockge");
     eprintln!("live dockge global.env: {} line(s)", global.lines().count());
 
-    // Full lifecycle proof (opt-in via DOCKGE_TEST_LIFECYCLE): deploy a
-    // throwaway stack dockge fully owns, read it back, restart it (MANAGE),
-    // then tear it down + delete it (cleanup). Uses a trivial `alpine` sleeper.
     if env("DOCKGE_TEST_LIFECYCLE").is_some() {
         let name = "orca-validate";
         let compose = "services:\n  probe:\n    image: alpine\n    command: [\"sleep\", \"600\"]\n";
 
-        // Idempotent: clear any leftover from a prior run before deploying.
         session.stack_action(name, "down").await.ok();
         session.delete_stack(name).await.ok();
 
@@ -102,5 +83,4 @@ async fn lists_stacks_against_live_dockge() {
         let deleted = session.delete_stack(name).await.expect("delete");
         eprintln!("CLEANUP delete {name} -> {deleted}");
     }
-    session.close().await;
 }

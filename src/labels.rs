@@ -1,20 +1,10 @@
-//! orca ownership labels for docker resources. Mirrors the contract in
-//! orca#772 and the docker plugin's `labels` module exactly; moves to
-//! `plugin_toolkit::labels` when that lands.
-
 use std::collections::BTreeMap;
 
-/// `true` on every container, volume, network and image orca creates.
 pub const MANAGED: &str = "orca.managed";
-/// The plugin that deployed the resource.
 pub const OWNER: &str = "orca.owner";
-/// The compose project or template name.
 pub const STACK: &str = "orca.stack";
-/// The compose service or container name (containers, volumes).
 pub const SERVICE: &str = "orca.service";
-/// The orca unit id, when one exists.
 pub const UNIT: &str = "orca.unit";
-/// The container path a volume is mounted at.
 pub const MOUNT: &str = "orca.mount";
 
 pub const HEAL: &str = "orca.heal";
@@ -25,10 +15,8 @@ pub const ICON_URL: &str = "orca.icon_url";
 pub const WEB_UI_URL: &str = "orca.web_ui_url";
 pub const UPDATE_AVAILABLE: &str = "orca.update_available";
 
-/// This plugin's `orca.owner` value.
 pub const OWNER_DOCKGE: &str = "dockge";
 
-/// The ownership labels of one resource.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Labels {
     pub owner: String,
@@ -73,7 +61,6 @@ impl Labels {
     }
 }
 
-/// Whether `labels` mark the resource as orca-managed.
 pub fn is_managed<'a>(mut labels: impl Iterator<Item = (&'a String, &'a String)>) -> bool {
     labels.any(|(k, v)| k == MANAGED && v == "true")
 }

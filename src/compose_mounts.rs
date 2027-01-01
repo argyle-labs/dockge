@@ -1,27 +1,8 @@
-//! Compose bind-mount propagation fix (orca #402 Part B).
-//!
-//! After a host CIFS/NFS remount, a new mount only propagates INTO a running
-//! container if the bind carries `rslave` propagation (the container-side
-//! complement to orca making its host mountpoints `rshared`). Without it the
-//! container keeps the stale mount and hits ENOENT. So before dockge deploys a
-//! stack we rewrite every **bind** volume to long syntax with
-//! `bind.propagation: rslave` — never overriding an explicit propagation.
-//!
-//! The transform is deliberately conservative: anything it can't confidently
-//! rewrite (unparseable YAML, unknown short-form flags, non-bind volumes) is
-//! left exactly as-is so a deploy is never blocked by this pass. Edits are made
-//! to the text (see [`crate::yaml_text`]), so the rest of the file is kept
-//! byte-for-byte.
-
 use plugin_toolkit::anyhow::Result;
 use serde_yaml::{Mapping, Value};
 
 use crate::yaml_text::{Text, render_map};
 
-/// Ensure every bind mount in `compose_yaml` uses long syntax with
-/// `bind.propagation: rslave`, unless a propagation is already set. Returns
-/// the text and notes on binds it left alone; the original text when there is
-/// nothing to do or it can't be parsed — this must never fail a deploy.
 pub fn ensure_bind_propagation(compose_yaml: &str) -> Result<(String, Vec<String>)> {
     let unchanged = |notes| Ok((compose_yaml.to_string(), notes));
     let doc: Value = match serde_yaml::from_str(compose_yaml) {
@@ -110,12 +91,8 @@ fn edit_bind(text: &mut Text, svc: &str, i: usize, old: &Value, new: &Value) -> 
     }
 }
 
-/// Rewrite one volume entry in place if it is a bind mount that lacks explicit
-/// propagation. Returns whether the entry was modified.
 fn rewrite_volume(entry: &mut Value) -> bool {
     match entry {
-        // Short form `"<src>:<dst>[:opts]"` — a bind only if the source is a
-        // host path. Convert to long syntax, preserving ro/rw + z/Z.
         Value::String(s) => {
             if let Some(long) = convert_short_bind(s) {
                 *entry = Value::Mapping(long);
@@ -124,23 +101,17 @@ fn rewrite_volume(entry: &mut Value) -> bool {
                 false
             }
         }
-        // Long form — only touch `type: bind` without an existing propagation.
         Value::Mapping(map) => ensure_long_bind_propagation(map),
         _ => false,
     }
 }
 
-/// True if `src` is a host path (bind), not a named volume.
 pub(crate) fn is_host_path(src: &str) -> bool {
     src.starts_with('/') || src.starts_with("./") || src.starts_with("../") || src.starts_with('~')
 }
 
-/// Convert a short-form bind string to a long-syntax mapping with
-/// `bind.propagation: rslave`. Returns `None` (leave unchanged) for named
-/// volumes, malformed entries, or unknown option flags we can't faithfully map.
 fn convert_short_bind(entry: &str) -> Option<Mapping> {
     let parts: Vec<&str> = entry.split(':').collect();
-    // `src:dst` or `src:dst:opts` only; anything else is ambiguous — leave it.
     if parts.len() < 2 || parts.len() > 3 {
         return None;
     }
@@ -158,7 +129,6 @@ fn convert_short_bind(entry: &str) -> Option<Mapping> {
                 "ro" => read_only = true,
                 "rw" | "" => {}
                 "z" | "Z" => selinux = Some(opt),
-                // Unknown flag: converting would drop it — keep entry as-is.
                 _ => return None,
             }
         }
@@ -180,9 +150,6 @@ fn convert_short_bind(entry: &str) -> Option<Mapping> {
     Some(map)
 }
 
-/// For a long-form `type: bind` entry, add `bind.propagation: rslave` when no
-/// propagation is set. Returns whether the mapping was modified. Non-bind types
-/// (volume/tmpfs/npipe) and entries with an explicit propagation are untouched.
 fn ensure_long_bind_propagation(map: &mut Mapping) -> bool {
     if map.get("type").and_then(Value::as_str) != Some("bind") {
         return false;

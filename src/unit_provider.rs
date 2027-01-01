@@ -1,28 +1,9 @@
-//! Dockge [`UnitProvider`] — compose **stacks** across every registered dockge
-//! instance, surfaced as units on the generic five-verb + `action` surface.
-//!
-//! One dockge plugin serves many instances, so a stack's [`UnitId::manager`] is
-//! `dockge@<endpoint>` — `invoke` parses the endpoint out of it and drives the
-//! right instance over Socket.IO. Each stack is a `stack` kind unit. Verbs map:
-//! - [`Verb::List`]   → every stack on every enabled endpoint
-//! - [`Verb::Detail`] → one stack's compose YAML / env / status, plus what it
-//!   leaves without orca's ownership labels
-//! - [`Verb::Update`] → action `start` / `stop` / `restart` / `down` / `update`
-//! - [`Verb::Delete`] → remove the stack
-//! - [`Verb::Create`] → action `deploy`: `deployStack` a new stack (add-only)
-//! - [`Verb::Upsert`] → action `set`: deploy add-if-absent, else update
-//!
-//! Deploys merge orca's ownership labels into the compose (see
-//! [`crate::ownership`]) and are dry runs unless the payload sets `execute`.
-//!
-//! Enumeration is resilient: an unreachable or failing endpoint is skipped
-//! (logged), never fatal to the whole list.
 #![allow(clippy::disallowed_types)]
 
 use plugin_toolkit::anyhow::{self, Result};
 use plugin_toolkit::contract::BoxFuture;
 use plugin_toolkit::contract::unit::{
-    ActionDecl, ActionOutcome, CreateArgs, DeleteArgs, DetailArgs, ItemOutcome, ItemsOutcome,
+    ActionDecl, ActionOutcome, CreateArgs, UnitDeleteArgs, DetailArgs, ItemOutcome, ItemsOutcome,
     KindDeclaration, ListArgs, UnitDescriptor, UnitId, UnitProvider, UpdateArgs, UpsertArgs, Verb,
     VerbArgs, VerbDecl, VerbOutcome,
 };
@@ -32,7 +13,7 @@ use plugin_toolkit::serde_json::{self, Value, json};
 
 use crate::Session;
 use crate::ownership::{EnvFiles, Labeled, Previous};
-use crate::tools::{enabled_endpoints, make_client};
+use crate::instance::{self, make_client};
 use plugin_toolkit::contract::CallerIdentity;
 
 const KIND: &str = "stack";
@@ -51,34 +32,21 @@ fn require_admin(subject: &str, caller: Option<&CallerIdentity>) -> Result<()> {
     }
 }
 
-/// Typed payload for `Create { action: "deploy" }` and `Upsert { action: "set" }`
-/// — everything dockge's `deployStack` (`docker compose up -d`) needs. `create`
-/// always adds a fresh stack; `upsert` decides add-vs-update from whether the
-/// named stack already exists on the endpoint.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(crate = "plugin_toolkit::serde")]
 #[schemars(crate = "plugin_toolkit::schemars")]
 pub struct StackDeployPayload {
-    /// Registered dockge endpoint (instance name) to deploy on.
     pub endpoint: String,
-    /// Stack name — the compose project directory dockge creates.
     pub name: String,
-    /// The `docker-compose.yaml` document.
     pub compose_yaml: String,
-    /// Optional `.env` contents for the stack (default: empty).
     #[serde(default)]
     pub compose_env: String,
-    /// Deploy. Omitted, returns the compose that would be sent and its diff
-    /// against `compose_yaml`, and changes nothing.
-    #[serde(default)]
-    pub execute: bool,
+    #[serde(default, rename = "dryRun")]
+    pub dry_run: bool,
 }
 
-/// Lifecycle actions accepted on `Verb::Update` — each maps to dockge's
-/// single-arg `<op>Stack` event.
 const ACTIONS: &[&str] = &["start", "stop", "restart", "down", "update"];
 
-/// The requests a deploy or detail makes, all on one dockge [`Session`].
 pub(crate) trait Stacks {
     async fn list_stacks(&self) -> Result<Value>;
     async fn get_stack(&self, name: &str) -> Result<Value>;
@@ -141,12 +109,11 @@ impl DockgeUnitProvider {
         }
     }
 
-    /// Collect `(endpoint, stack_name, stack_meta)` across every enabled
-    /// endpoint, skipping any instance that can't be reached or listed.
     async fn all_stacks() -> Result<Vec<(String, String, Value)>> {
         let mut out = Vec::new();
-        for ep in enabled_endpoints()? {
-            let client = match make_client(&ep) {
+        for inst in instance::enabled()? {
+            let ep = inst.name.clone();
+            let client = match instance::client(&inst) {
                 Ok(c) => c,
                 Err(e) => {
                     plugin_toolkit::tracing::warn!("dockge endpoint {ep}: {e}");
@@ -154,11 +121,7 @@ impl DockgeUnitProvider {
                 }
             };
             let listed = match client.connect().await {
-                Ok(session) => {
-                    let list = session.list_stacks().await;
-                    session.close().await;
-                    list
-                }
+                Ok(session) => session.list_stacks().await,
                 Err(e) => Err(e),
             };
             match listed {
@@ -203,9 +166,7 @@ impl DockgeUnitProvider {
     async fn do_detail(&self, args: DetailArgs) -> Result<VerbOutcome> {
         let ep = Self::endpoint_of(&args.id.manager).to_string();
         let session = make_client(&ep)?.connect().await?;
-        let out = Self::detail(&session, args).await;
-        session.close().await;
-        out
+        Self::detail(&session, args).await
     }
 
     async fn detail(s: &impl Stacks, args: DetailArgs) -> Result<VerbOutcome> {
@@ -243,7 +204,6 @@ impl DockgeUnitProvider {
         }
         let session = make_client(&ep)?.connect().await?;
         let acted = session.stack_action(&args.id.id, op).await;
-        session.close().await;
         acted?;
         Ok(VerbOutcome::Action(ActionOutcome {
             changed: true,
@@ -251,12 +211,11 @@ impl DockgeUnitProvider {
         }))
     }
 
-    async fn do_delete(&self, args: DeleteArgs) -> Result<VerbOutcome> {
+    async fn do_delete(&self, args: UnitDeleteArgs) -> Result<VerbOutcome> {
         require_admin("stack delete", args.caller.as_ref())?;
         let ep = Self::endpoint_of(&args.id.manager).to_string();
         let session = make_client(&ep)?.connect().await?;
         let deleted = session.delete_stack(&args.id.id).await;
-        session.close().await;
         deleted?;
         Ok(VerbOutcome::Action(ActionOutcome {
             changed: true,
@@ -264,22 +223,16 @@ impl DockgeUnitProvider {
         }))
     }
 
-    /// Parse the shared deploy payload from a create/upsert args string.
     fn parse_deploy_payload(raw: Option<String>) -> Result<StackDeployPayload> {
         let raw = raw.ok_or_else(|| anyhow::anyhow!("deploy requires a payload"))?;
         serde_json::from_str(&raw).map_err(|e| anyhow::anyhow!("deploy payload: {e}"))
     }
 
-    /// The compose actually sent to dockge for `p`: bind propagation forced
-    /// and ownership labels merged in.
     fn prepare(
         p: &StackDeployPayload,
         previous: Previous<'_>,
         global: Result<&str, &str>,
     ) -> Result<Labeled> {
-        // Force `rslave` propagation on bind mounts so a host CIFS/NFS remount
-        // propagates INTO the container (orca #402 Part B). Never block a
-        // deploy on this transform — fall back to the original YAML.
         let (compose_yaml, mut notes) =
             crate::compose_mounts::ensure_bind_propagation(&p.compose_yaml)
                 .unwrap_or_else(|_| (p.compose_yaml.clone(), Vec::new()));
@@ -293,9 +246,6 @@ impl DockgeUnitProvider {
         Ok(labeled)
     }
 
-    /// `labeled.notes`, plus the engine state the labels on volumes and
-    /// networks new to the stack assume: the plugin cannot see whether they
-    /// exist.
     fn dry_run_notes(labeled: &Labeled) -> Vec<String> {
         let mut notes = labeled.notes.clone();
         notes.extend(labeled.assumed_new.iter().map(|r| {
@@ -304,9 +254,6 @@ impl DockgeUnitProvider {
         notes
     }
 
-    /// Deploy a stack. `is_add` = true creates a fresh stack (dockge errors if it
-    /// already exists); false updates an existing one. A dry run unless
-    /// `p.execute`.
     async fn deploy(
         s: &impl Stacks,
         p: StackDeployPayload,
@@ -315,7 +262,7 @@ impl DockgeUnitProvider {
     ) -> Result<VerbOutcome> {
         let global = s.global_env().await.map_err(|e| format!("{e:#}"));
         let labeled = Self::prepare(&p, previous, global.as_deref().map_err(String::as_str))?;
-        let body = if p.execute {
+        let body = if !p.dry_run {
             let ack = s
                 .deploy_stack(&p.name, &labeled.yaml, &p.compose_env, is_add)
                 .await?;
@@ -364,21 +311,14 @@ impl DockgeUnitProvider {
         }
         let p = Self::parse_deploy_payload(args.payload)?;
         let session = make_client(&p.endpoint)?.connect().await?;
-        // Create is add-only: dockge rejects deploying over an existing stack.
-        let out = Self::deploy(&session, p, true, Previous::New).await;
-        session.close().await;
-        out
+        Self::deploy(&session, p, true, Previous::New).await
     }
 
-    /// Idempotent create-or-update: add the stack if absent on the endpoint,
-    /// otherwise redeploy over the existing one.
     async fn do_upsert(&self, args: UpsertArgs) -> Result<VerbOutcome> {
         require_admin("stack upsert", args.caller.as_ref())?;
         let p = Self::parse_deploy_payload(args.payload)?;
         let session = make_client(&p.endpoint)?.connect().await?;
-        let out = Self::upsert(&session, p).await;
-        session.close().await;
-        out
+        Self::upsert(&session, p).await
     }
 
     async fn upsert(s: &impl Stacks, p: StackDeployPayload) -> Result<VerbOutcome> {
@@ -455,8 +395,6 @@ impl UnitProvider for DockgeUnitProvider {
                     }],
                 },
             ],
-            // Dockge manages compose stacks it deploys itself; it declares no
-            // restore-sufficient state to core's backup layer.
             backup_spec: None,
         }]
     }
@@ -539,7 +477,7 @@ mod tests {
             (
                 "delete",
                 refused(
-                    p.do_delete(DeleteArgs {
+                    p.do_delete(UnitDeleteArgs {
                         id: id.clone(),
                         caller: who.clone(),
                     })
@@ -599,8 +537,8 @@ mod tests {
     }
 
     #[test]
-    fn deploy_payload_defaults_to_dry_run() {
-        assert!(!payload("services: {}\n").execute);
+    fn deploy_payload_defaults_to_applying() {
+        assert!(!payload("services: {}\n").dry_run);
     }
 
     #[test]
@@ -680,8 +618,6 @@ mod tests {
         );
     }
 
-    /// Records every request so a test can see what one verb sent over its
-    /// one session.
     #[derive(Default)]
     struct Recorder {
         stacks: Value,
@@ -736,8 +672,7 @@ mod tests {
             stack: json!({ "stack": { "composeYAML": COMPOSE, "composeENV": "" } }),
             ..Recorder::default()
         };
-        let mut p = payload(COMPOSE);
-        p.execute = true;
+        let p = payload(COMPOSE);
         DockgeUnitProvider::upsert(&s, p).await.unwrap();
         assert_eq!(
             s.calls(),
@@ -751,8 +686,7 @@ mod tests {
             stacks: json!({}),
             ..Recorder::default()
         };
-        let mut p = payload(COMPOSE);
-        p.execute = true;
+        let p = payload(COMPOSE);
         DockgeUnitProvider::upsert(&s, p).await.unwrap();
         assert_eq!(s.calls(), ["list", "getSettings", "deploy media add=true"]);
     }
@@ -760,7 +694,9 @@ mod tests {
     #[tokio::test]
     async fn a_dry_run_deploy_never_sends_the_compose() {
         let s = Recorder::default();
-        DockgeUnitProvider::deploy(&s, payload(COMPOSE), true, Previous::New)
+        let mut p = payload(COMPOSE);
+        p.dry_run = true;
+        DockgeUnitProvider::deploy(&s, p, true, Previous::New)
             .await
             .unwrap();
         assert_eq!(s.calls(), ["getSettings"]);

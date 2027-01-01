@@ -1,35 +1,13 @@
-//! Dockge stack-manager plugin. Socket.IO client + domain registrations.
-//!
-//! Dockge exposes **no REST API** — it is Socket.IO v4 (Engine.IO v4) over
-//! WebSocket, auth = username/password → JWT in the login ack, authorized
-//! per-connection. This [`Client`] wraps the toolkit's generic
-//! [`plugin_toolkit::socketio`] transport; the plugin owns only dockge's event
-//! vocabulary.
-//!
-//! Surface: dockge registers real domain backends (see [`registration`]) —
-//! `unit` (compose stacks as managed units on the five-verb surface) and
-//! `topology` (one claim per stack per endpoint, for fleet inventory), plus the
-//! endpoint registry `dockge.{list,detail,create,update,delete}` (the dockge
-//! *instances*). No bespoke **stack** verbs — stacks ride the generic unit
-//! surface.
-//!
-//! Deploy/backup/restore of the dockge web app *itself* rides a
-//! [`DockgeBackend`] implementing `ServiceBackend` — deliberately NOT a set
-//! of bespoke `dockge.*` tool verbs (the old `lifecycle` module both
-//! collided with the endpoint registry's `dockge.update` and violated the
-//! five-verb surface).
-// Socket.IO frames are dynamic JSON; Value lives only at this transport edge.
 #![allow(clippy::disallowed_types)]
 
 pub mod compose_mounts;
 pub mod labels;
 pub mod ownership;
-pub mod tools;
+pub mod instance;
 pub mod topology;
 pub mod unit_provider;
 pub mod yaml_text;
 
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use plugin_toolkit::anyhow::{Context, Result, bail};
@@ -38,11 +16,10 @@ use plugin_toolkit::service::{
     BoxFuture, Routes, Runtime, ServiceBackend, ServiceCapability, ServiceError, ServiceStatus,
     WorkloadSpec,
 };
-use plugin_toolkit::socketio::{PushHandler, SocketConfig, SocketSession};
+use plugin_toolkit::stream_client::{SocketIo, StreamClient, StreamConfig, TlsTrust};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
-/// Dockge's own app backend — deploy/backup/restore of the dockge web app
-/// itself. Distinct from [`unit_provider::DockgeUnitProvider`], which drives
-/// the stacks *dockge manages*, not dockge's own state.
 #[derive(Debug, Clone)]
 pub struct DockgeBackend {
     provider: &'static str,
@@ -77,8 +54,6 @@ impl ServiceBackend for DockgeBackend {
         5001
     }
 
-    /// `/opt/stacks` and the docker socket are operational mounts dockge
-    /// needs to manage other stacks, not dockge's own backup state.
     fn data_paths(&self) -> Vec<String> {
         vec!["/app/data".to_string()]
     }
@@ -111,39 +86,43 @@ impl ServiceBackend for DockgeBackend {
 }
 
 const ACK_TIMEOUT: Duration = Duration::from_secs(8);
-/// Dockge builds the stack list with `docker compose ls`, slow on a busy
-/// host.
 const STACK_LIST_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Deploying pulls images + starts containers — allow much longer than a
-/// plain ack.
 const DEPLOY_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Dockge routes every stack op through an **agent wrapper**: the client emits
-/// the real event inside an `"agent"` frame — `emit("agent", endpoint, event,
-/// …args)` — and the server pushes back as `["<event>", <data>]`. For a direct
-/// connection the endpoint is empty (dockge treats a falsy endpoint as "this
-/// instance"). Raw events (`requestStackList`, `getStack`, …) are silently
-/// ignored by the server, so they MUST go through this wrapper.
 const AGENT_LOCAL: &str = "";
 
-/// Build the positional args for an agent-wrapped emit: `[endpoint, event,
-/// …extra]`.
-fn agent_args(event: &str, extra: &[Value]) -> Vec<Value> {
-    let mut args = vec![json!(AGENT_LOCAL), json!(event)];
-    args.extend_from_slice(extra);
-    args
+#[plugin_toolkit::prelude::orca::object(serialize_only, no_schema, no_clone, rename_all = "camelCase")]
+#[orca(tag = "event", content = "args")]
+enum Call {
+    Login {
+        username: String,
+        password: String,
+        token: String,
+    },
+    Agent(Vec<Value>),
+    GetSettings,
 }
 
-/// Connection details for one dockge instance. `password` is supplied by the
-/// caller (loaded from the endpoint row's `#[secret]` field / the secrets
-/// domain); it is never logged.
+#[plugin_toolkit::prelude::orca::object(deserialize_only, no_schema, no_clone, rename_all = "camelCase")]
+#[orca(tag = "event", content = "args")]
+enum Push {
+    Agent(Value),
+}
+
+type Stream = StreamClient<SocketIo<Push, Call>>;
+
+fn agent(event: &str, extra: &[Value]) -> Call {
+    let mut args = vec![json!(AGENT_LOCAL), json!(event)];
+    args.extend_from_slice(extra);
+    Call::Agent(args)
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub base_url: String,
     pub username: String,
     pub password: String,
-    /// Accept self-signed TLS (homelab `wss`).
     pub insecure: bool,
 }
 
@@ -167,8 +146,6 @@ impl Config {
     }
 }
 
-/// A dockge instance. [`Client::connect`] opens an authenticated
-/// [`Session`]; callers run all of one operation's requests on it.
 #[derive(Clone)]
 pub struct Client {
     cfg: Config,
@@ -179,132 +156,80 @@ impl Client {
         Self { cfg }
     }
 
-    /// Connect and log in. Every login runs dockge's afterLogin (a
-    /// `docker compose ls` and a connection to each agent) and counts against
-    /// its shared login rate limit (20 a minute), so open one session per
-    /// operation, not one per request.
     pub async fn connect(&self) -> Result<Session> {
-        let stacklist: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
-        let slot = stacklist.clone();
-        let handlers: Vec<(String, PushHandler)> = vec![(
-            "agent".to_string(),
-            Arc::new(move |v: Value| {
-                // Server → client agent frame: `["stackList", { ok,
-                // stackList, endpoint }]`. Capture the data object.
-                if let Some(arr) = v.as_array()
-                    && arr.first().and_then(Value::as_str) == Some("stackList")
-                    && let Ok(mut g) = slot.lock()
-                {
-                    *g = Some(arr.get(1).cloned().unwrap_or(Value::Null));
-                }
-            }) as PushHandler,
-        )];
-
-        let socket = SocketSession::connect_with(
-            SocketConfig::new(&self.cfg.base_url)
-                .insecure(self.cfg.insecure)
+        let tls = if self.cfg.insecure {
+            TlsTrust::AcceptInvalid
+        } else {
+            TlsTrust::Verify
+        };
+        let stream = Stream::connect(
+            StreamConfig::new(&self.cfg.base_url)
+                .tls(tls)
                 .connect_timeout(CONNECT_TIMEOUT),
-            handlers,
+            SocketIo::default(),
+            &CancellationToken::new(),
         )
         .await
         .with_context(|| format!("connect dockge at {}", self.cfg.base_url))?;
-
-        // Dockge login: username/password (+ empty 2FA token) → JWT in the ack.
-        let ack = socket
-            .emit_ack(
-                "login",
-                json!({
-                    "username": self.cfg.username,
-                    "password": self.cfg.password,
-                    "token": "",
-                }),
-                ACK_TIMEOUT,
-            )
-            .await;
-        let ack = match ack {
-            Ok(a) => a,
-            Err(e) => {
-                socket.disconnect().await.ok();
-                return Err(e.context("dockge login"));
-            }
+        let login = Call::Login {
+            username: self.cfg.username.clone(),
+            password: self.cfg.password.clone(),
+            token: String::new(),
         };
+        let ack: Value = stream
+            .ask(login, ACK_TIMEOUT)
+            .await
+            .context("dockge login")?;
         if !ack_ok(&ack) {
-            socket.disconnect().await.ok();
             bail!("dockge login rejected: {}", ack_msg(&ack));
         }
         Ok(Session {
-            socket: Some(socket),
-            stacklist,
+            stream: Mutex::new(stream),
         })
     }
 }
 
-/// One authenticated connection to a dockge instance. Dropped without
-/// [`Session::close`] (a cancelled or panicking verb), it disconnects in the
-/// background: the transport reconnects on its own, so a leaked session
-/// would keep logging back in.
 pub struct Session {
-    socket: Option<SocketSession>,
-    stacklist: Arc<Mutex<Option<Value>>>,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        if let Some(socket) = self.socket.take() {
-            plugin_toolkit::reactor::spawn_detached(async move {
-                socket.disconnect().await.ok();
-            });
-        }
-    }
+    stream: Mutex<Stream>,
 }
 
 impl Session {
-    pub async fn close(mut self) {
-        if let Some(socket) = self.socket.take() {
-            socket.disconnect().await.ok();
-        }
+    async fn ask(&self, call: Call, timeout: Duration) -> Result<Value> {
+        self.stream.lock().await.ask(call, timeout).await
     }
 
-    fn socket(&self) -> Result<&SocketSession> {
-        self.socket.as_ref().context("dockge session is closed")
-    }
-
-    /// All stacks on this instance, as dockge's `stackList` map
-    /// (`{ name: { status, tags, … } }`).
     pub async fn list_stacks(&self) -> Result<Value> {
-        // Dockge acks the agent-wrapped request, then pushes the list as a
-        // `stackList` agent frame once `docker compose ls` returns; anything
-        // already captured is from before this request.
-        let ack = self
-            .socket()?
-            .emit_ack_args("agent", agent_args("requestStackList", &[]), ACK_TIMEOUT)
+        let mut stream = self.stream.lock().await;
+        let ack: Value = stream
+            .ask(agent("requestStackList", &[]), ACK_TIMEOUT)
             .await
             .context("request dockge stack list")?;
         if !ack_ok(&ack) {
             bail!("dockge refused the stack list request: {}", ack_msg(&ack));
         }
-        if let Ok(mut g) = self.stacklist.lock() {
-            g.take();
-        }
-        let payload = wait_for_slot(&self.stacklist, STACK_LIST_TIMEOUT)
-            .await
-            .context("dockge sent no stack list")?;
+        while let Ok(Some(_)) = tokio::time::timeout(Duration::ZERO, stream.next_event()).await {}
+        let payload = tokio::time::timeout(STACK_LIST_TIMEOUT, async {
+            while let Some(Push::Agent(frame)) = stream.next_event().await {
+                if let Some(data) = stack_list_frame(frame) {
+                    return Some(data);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+        .context("dockge sent no stack list")?;
         stack_list(&payload)
     }
 
-    /// One stack's detail (`{ name, composeYAML, composeENV, status, … }`).
     pub async fn get_stack(&self, name: &str) -> Result<Value> {
         if name.is_empty() {
             bail!("missing stack name");
         }
-        self.socket()?
-            .emit_ack_args("agent", agent_args("getStack", &[json!(name)]), ACK_TIMEOUT)
-            .await
+        self.ask(agent("getStack", &[json!(name)]), ACK_TIMEOUT).await
     }
 
-    /// Run a lifecycle action against a stack. `op` ∈
-    /// `start` | `stop` | `restart` | `down` | `update` — mapped to dockge's
-    /// agent-wrapped `<op>Stack` event.
     pub async fn stack_action(&self, name: &str, op: &str) -> Result<Value> {
         if name.is_empty() {
             bail!("missing stack name");
@@ -313,41 +238,25 @@ impl Session {
             "start" | "stop" | "restart" | "down" | "update" => format!("{op}Stack"),
             other => bail!("unknown stack action: {other}"),
         };
-        // Lifecycle actions shell out to `docker compose` (start/stop/pull) and
-        // can take far longer than a plain ack, so allow the deploy timeout.
-        self.socket()?
-            .emit_ack_args("agent", agent_args(&event, &[json!(name)]), DEPLOY_TIMEOUT)
-            .await
+        self.ask(agent(&event, &[json!(name)]), DEPLOY_TIMEOUT).await
     }
 
-    /// Remove a stack.
     pub async fn delete_stack(&self, name: &str) -> Result<Value> {
         if name.is_empty() {
             bail!("missing stack name");
         }
-        self.socket()?
-            .emit_ack_args(
-                "agent",
-                agent_args("deleteStack", &[json!(name)]),
-                ACK_TIMEOUT,
-            )
+        self.ask(agent("deleteStack", &[json!(name)]), ACK_TIMEOUT)
             .await
     }
 
-    /// The stacks directory's `global.env`, which dockge passes to every
-    /// compose run before the stack's `.env`; empty when there is none.
     pub async fn global_env(&self) -> Result<String> {
         let ack = self
-            .socket()?
-            .emit_ack_args("getSettings", Vec::new(), ACK_TIMEOUT)
+            .ask(Call::GetSettings, ACK_TIMEOUT)
             .await
             .context("dockge getSettings")?;
         global_env(&ack)
     }
 
-    /// Create + deploy a stack (dockge `deployStack`: `docker compose up -d`).
-    /// `is_add` = true for a new stack. Deploying pulls images + starts
-    /// containers, so this uses a longer timeout than the ack ops.
     pub async fn deploy_stack(
         &self,
         name: &str,
@@ -358,30 +267,28 @@ impl Session {
         if name.is_empty() {
             bail!("missing stack name");
         }
-        self.socket()?
-            .emit_ack_args(
-                "agent",
-                agent_args(
-                    "deployStack",
-                    &[
-                        json!(name),
-                        json!(compose_yaml),
-                        json!(compose_env),
-                        json!(is_add),
-                    ],
-                ),
-                DEPLOY_TIMEOUT,
-            )
-            .await
+        let args = [
+            json!(name),
+            json!(compose_yaml),
+            json!(compose_env),
+            json!(is_add),
+        ];
+        self.ask(agent("deployStack", &args), DEPLOY_TIMEOUT).await
     }
 }
 
-/// What dockge's `getSettings` reports as `globalENV` when there is no
-/// `global.env`.
+fn stack_list_frame(frame: Value) -> Option<Value> {
+    let Value::Array(mut parts) = frame else {
+        return None;
+    };
+    if parts.first().and_then(Value::as_str) != Some("stackList") {
+        return None;
+    }
+    Some(if parts.len() > 1 { parts.swap_remove(1) } else { Value::Null })
+}
+
 const GLOBAL_ENV_PLACEHOLDER: &str = "# VARIABLE=value #comment";
 
-/// The stacks directory's `global.env` from a `getSettings` ack; empty when
-/// dockge has none.
 fn global_env(ack: &Value) -> Result<String> {
     if !ack_ok(ack) {
         bail!("dockge refused getSettings: {}", ack_msg(ack));
@@ -393,8 +300,6 @@ fn global_env(ack: &Value) -> Result<String> {
     }
 }
 
-/// The stacks in a `stackList` push, `{ ok, stackList: { name: {…} }, endpoint }`.
-/// A refused or malformed list is an error, never an empty one.
 fn stack_list(payload: &Value) -> Result<Value> {
     if payload.get("ok").and_then(Value::as_bool) == Some(false) {
         bail!("dockge refused the stack list: {}", ack_msg(payload));
@@ -405,7 +310,6 @@ fn stack_list(payload: &Value) -> Result<Value> {
     }
 }
 
-/// A dockge ack is `{ ok: bool, msg?: string, … }`.
 pub(crate) fn ack_ok(ack: &Value) -> bool {
     ack.get("ok").and_then(Value::as_bool).unwrap_or(false)
 }
@@ -415,22 +319,6 @@ pub(crate) fn ack_msg(ack: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("no message")
         .to_string()
-}
-
-/// Poll a capture slot for a pushed payload until `limit` passes.
-async fn wait_for_slot(slot: &Arc<Mutex<Option<Value>>>, limit: Duration) -> Option<Value> {
-    let deadline = plugin_toolkit::time::Deadline::after(limit);
-    loop {
-        if let Ok(mut g) = slot.lock()
-            && let Some(v) = g.take()
-        {
-            return Some(v);
-        }
-        if deadline.reached() {
-            return None;
-        }
-        plugin_toolkit::time::sleep(Duration::from_millis(100)).await;
-    }
 }
 
 #[cfg(test)]
@@ -477,22 +365,15 @@ mod tests {
         assert!(global_env(&json!({ "ok": true, "data": {} })).is_err());
     }
 
-    #[tokio::test]
-    async fn wait_for_slot_takes_a_late_push_and_gives_up_at_the_limit() {
-        let slot = Arc::new(Mutex::new(None));
-        let pusher = slot.clone();
-        let push = tokio::spawn(async move {
-            plugin_toolkit::time::sleep(Duration::from_millis(250)).await;
-            *pusher.lock().unwrap() = Some(json!({ "ok": true }));
-        });
-        let got = wait_for_slot(&slot, Duration::from_secs(5)).await;
-        push.await.unwrap();
-        assert_eq!(got, Some(json!({ "ok": true })));
-        assert!(slot.lock().unwrap().is_none());
-
-        let start = std::time::Instant::now();
-        assert_eq!(wait_for_slot(&slot, Duration::from_millis(300)).await, None);
-        assert!(start.elapsed() >= Duration::from_millis(300));
+    #[test]
+    fn stack_list_frame_takes_only_stack_lists() {
+        let data = json!({ "ok": true });
+        assert_eq!(
+            stack_list_frame(json!(["stackList", data.clone()])),
+            Some(data)
+        );
+        assert_eq!(stack_list_frame(json!(["info", {}])), None);
+        assert_eq!(stack_list_frame(json!("stackList")), None);
     }
 
     #[test]

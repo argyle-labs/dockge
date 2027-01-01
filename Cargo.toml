@@ -1,6 +1,6 @@
 [package]
 name = "dockge"
-version = "0.0.0"
+version = "0.1.7"
 license = "LicenseRef-PolyForm-Strict-1.0.0"
 edition = "2024"
 description = "Dockge self-hosted Compose stack manager — orca plugin + deploy assets"
@@ -11,40 +11,23 @@ category = "infra"
 [lib]
 name = "dockge"
 path = "src/lib.rs"
-# `rlib` retains the in-crate `#[cfg(test)]` harness + lets the workspace use it
-# as a normal Rust lib. The plugin artifact is the `[[bin]]` below — a dynamic
-# subprocess the loader spawns, not a dlopened cdylib.
 crate-type = ["rlib"]
 
 [[bin]]
 name = "dockge"
 path = "src/main.rs"
 
-# Dockge stack-manager plugin. Socket.IO client (dockge has NO REST — it is
-# Socket.IO v4, user/pass → JWT-in-ack) + `endpoint_resource!` CRUD registry for
-# the dockge *instances* + a `unit` domain backend surfacing compose stacks. No
-# bespoke stack verbs; stacks ride the generic five-verb surface.
-
 [dependencies]
-# The SOLE orca dependency. Every external crate the plugin needs — serde,
-# serde_json, schemars, clap, urlencoding, anyhow, async-trait, tokio,
-# rusqlite, db, dispatch, contract, derive, inventory — is reached through
-# `plugin_toolkit::*` / its prelude, or injected by the
-# `#[orca_tool]`/`endpoint_resource!` macro expansions (which emit
-# `::plugin_toolkit::*` paths). The plugin source names no external crate.
-plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "main", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "socketio", "containers"] }
-# Order-preserving compose-YAML rewrite for bind-mount propagation (orca #402
-# Part B). Reuses the serde the toolkit already re-exports — no second copy.
+plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "feat/core-complete", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "stream-client", "containers"] }
+serde = { version = "1", features = ["derive"] }
+schemars = "1"
 serde_yaml = "0.9"
+tokio = { version = "1", features = ["sync", "time"] }
+tokio-util = "0.7"
 
 [dev-dependencies]
-# Dev-only: the in-crate tests reach serde_json + tokio. The env-gated
-# integration test (`DOCKGE_TEST_URL`) drives a live dockge over Socket.IO.
-plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "main", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "socketio", "containers"] }
-tokio    = { version = "1", features = ["macros", "rt-multi-thread"] }
+plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "feat/core-complete", package = "orca-plugin-toolkit", default-features = false, features = ["testing"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
-# Match orca's workspace lint floor: discarding a Result/Option via
-# `let _ = ...` was a load-bearing past incident, so keep it a hard error here
-# too — the plugin must stay portable back into the orca workspace.
 [lints.clippy]
 let_underscore_must_use = "deny"

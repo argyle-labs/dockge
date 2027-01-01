@@ -1,28 +1,3 @@
-//! Ownership labels for stacks deployed through dockge, and the per-stack
-//! report of what is left unlabeled (see [`crate::labels`]).
-//!
-//! Dockge stores one compose file per stack and its Socket.IO API takes no
-//! override file, so the labels are written into the compose YAML itself, as
-//! line edits that keep the rest of the text (see [`crate::yaml_text`]). The
-//! deploy dry run returns the diff; nothing is sent to dockge without
-//! `execute`.
-//!
-//! Containers are always labeled. Labels on an existing volume or network
-//! cannot change, and compose asks to recreate one whose declared labels
-//! differ: a volume loses its data, and a network shared with another
-//! project leaves the stack down. The plugin cannot see the engine, so the
-//! stack's previously deployed compose stands in for it: a volume or network
-//! it already declared keeps the orca labels it had (none if it had none),
-//! and only new ones are labeled. When that compose cannot be read, every
-//! declared volume and network is treated as existing and unlabeled. One with
-//! an explicit `name:` may be shared outside the stack and is never labeled.
-//!
-//! Anonymous volumes cannot carry labels. On a new stack each is converted to
-//! a named volume `<project>_<service>_<path-slug>`, as the docker plugin
-//! names them; on an existing stack converting would mount a fresh, empty
-//! volume, and on a replicated service one volume would replace one per
-//! replica, so those are reported instead.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use plugin_toolkit::anyhow::{Context, Result, anyhow, bail};
@@ -33,7 +8,6 @@ use crate::compose_mounts::is_host_path;
 use crate::labels::{self, Labels, OWNER, OWNER_DOCKGE, STACK};
 use crate::yaml_text::{Refusal, Text, quote};
 
-/// `/var/lib/app data` → `var_lib_app_data`.
 pub fn slug(path: &str) -> String {
     let s: String = path
         .chars()
@@ -53,51 +27,34 @@ pub fn slug(path: &str) -> String {
     if s.is_empty() { "root".to_string() } else { s }
 }
 
-/// What the stack looked like before this deploy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Previous<'a> {
-    /// The stack does not exist yet.
     New,
-    /// The stack exists but its compose could not be read.
     Unknown,
-    /// The stack's currently deployed compose and `.env`.
     Compose { yaml: &'a str, env: &'a str },
 }
 
-/// The env files dockge hands compose, `--env-file ../global.env --env-file
-/// ./.env`; the later file wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnvFiles<'a> {
-    /// The stacks directory's `global.env`, or why it could not be read.
     pub global: Result<&'a str, &'a str>,
-    /// The stack's `.env`.
     pub stack: &'a str,
 }
 
-/// A compose file with ownership labels written in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Labeled {
     pub yaml: String,
-    /// Resources left unlabeled, and why.
     pub notes: Vec<String>,
-    /// Resources left without orca's labels, e.g. `volume 'data'`.
     pub unlabeled: Vec<String>,
-    /// Volumes and networks new to the stack that carry orca's labels on the
-    /// assumption that the engine has none by that name yet.
     pub assumed_new: Vec<String>,
 }
 
-/// Resources a stack's compose leaves without orca's labels.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(crate = "plugin_toolkit::serde", rename_all = "camelCase")]
 pub struct Coverage {
-    /// The stack uses `include:` or `extends`, which this report does not
-    /// follow.
     pub partial: bool,
     pub services: Vec<String>,
     pub networks: Vec<String>,
     pub volumes: Vec<String>,
-    /// `<service>:<container path>`.
     pub anonymous_volumes: Vec<String>,
 }
 
@@ -161,9 +118,6 @@ fn is_external(entry: Option<&Value>) -> bool {
         .is_some_and(|x| !matches!(x, Value::Bool(false) | Value::Null))
 }
 
-/// Whether `entry` carries the labels this stack writes. An explicitly named
-/// volume or network that does is one a previous deploy converted; it is
-/// left as written.
 fn is_ours(entry: Option<&Value>, project: &str) -> bool {
     let have = label_map(entry.and_then(|e| e.get("labels")));
     labels::is_managed(have.iter())
@@ -183,7 +137,6 @@ fn uses_default_network(spec: &Value) -> bool {
     }
 }
 
-/// `scale` / `deploy.replicas`; `None` when set to something not a number.
 fn replicas(spec: &Value) -> Option<i64> {
     let scale = spec.get("scale");
     let deploy = spec.get("deploy").and_then(|d| d.get("replicas"));
@@ -208,7 +161,6 @@ fn list_key(e: &Value) -> Option<&str> {
     Some(s.split_once('=').map_or(s, |(k, _)| k))
 }
 
-/// A compose `labels` value, map or `k=v` list form.
 fn label_map(v: Option<&Value>) -> BTreeMap<String, String> {
     match v {
         Some(Value::Mapping(m)) => m
@@ -227,7 +179,6 @@ fn label_map(v: Option<&Value>) -> BTreeMap<String, String> {
     }
 }
 
-/// `labels` a `<<` merge key would give `map`. Earlier merge sources win.
 fn inherited_labels(map: &Mapping) -> Option<Value> {
     match map.get("<<")? {
         Value::Mapping(m) => m.get("labels").cloned(),
@@ -236,7 +187,6 @@ fn inherited_labels(map: &Mapping) -> Option<Value> {
     }
 }
 
-/// `doc` with `<<` merge keys resolved.
 fn merged(doc: &Value) -> Result<Value> {
     let mut d = doc.clone();
     d.apply_merge().context("compose merge keys")?;
@@ -249,8 +199,6 @@ fn has_services(doc: &Value) -> bool {
         .is_some_and(|m| !m.is_empty())
 }
 
-/// What [`label`] and [`audit`] cannot see: `include:` files and the
-/// services an `extends` pulls in.
 fn partial_notes(doc: &Value) -> Vec<String> {
     let mut notes = Vec::new();
     if doc.get("include").is_some() {
@@ -272,7 +220,6 @@ fn partial_notes(doc: &Value) -> Vec<String> {
     notes
 }
 
-/// `node`'s labels after [`Text::set_labels`] with the same arguments.
 fn set_labels(
     node: &mut Value,
     wanted: &BTreeMap<String, String>,
@@ -333,7 +280,6 @@ enum Prior {
     Managed(BTreeMap<String, String>),
 }
 
-/// The previous deploy, as far as it tells which volumes and networks exist.
 enum Before {
     New,
     Unknown,
@@ -341,10 +287,6 @@ enum Before {
 }
 
 impl Before {
-    /// Dockge answers an unreadable compose with an empty string, and a file
-    /// of comments parses to null: neither says what exists, so anything but
-    /// a document with at least one service is unknown. A previous deploy
-    /// under another project name owns none of this project's resources.
     fn new(
         previous: Previous<'_>,
         stack: &str,
@@ -410,7 +352,6 @@ fn parse(yaml: &str) -> Result<Value> {
     serde_yaml::from_str(yaml).context("compose YAML does not parse")
 }
 
-/// The text being edited and the document it must read back as.
 struct Editor {
     text: Text,
     doc: Value,
@@ -424,9 +365,6 @@ impl Editor {
         self.unlabeled.push(resource.to_string());
     }
 
-    /// Run `f`, then check the text still reads back as the document. On
-    /// refusal or mismatch undo only this edit and leave `resource`
-    /// unlabeled.
     fn try_edit(
         &mut self,
         resource: &str,
@@ -449,7 +387,6 @@ impl Editor {
         self.doc.get_mut(section).and_then(|s| s.get_mut(key))
     }
 
-    /// Set `wanted` on the existing node `section.key`.
     fn label(
         &mut self,
         section: &str,
@@ -482,7 +419,6 @@ impl Editor {
         });
     }
 
-    /// Add the entry `section.key` with `body`, creating the section.
     fn add(&mut self, section: &str, key: &str, body: Mapping) -> Result<(), Refusal> {
         self.text.add_entry(section, key, &body)?;
         let root = self
@@ -501,7 +437,6 @@ impl Editor {
         Ok(())
     }
 
-    /// Point anonymous mount `i` of `svc` at named volume `volume`.
     fn convert(&mut self, svc: &str, i: usize, volume: &str, target: &str) -> Result<(), Refusal> {
         let at = self.text.path(&["services", svc])?;
         let item = self.text.seq_item(at, "volumes", i)?;
@@ -533,8 +468,6 @@ impl Editor {
     }
 }
 
-/// `COMPOSE_PROJECT_NAME` from a dotenv `compose_env`; compose lets it
-/// override the `name:` key.
 fn env_project(compose_env: &str) -> Option<String> {
     compose_env
         .lines()
@@ -571,7 +504,6 @@ fn labels_body(labels: &BTreeMap<String, String>) -> Mapping {
     m
 }
 
-/// Every resource [`label`] would consider in `doc`.
 fn resources(doc: &Value) -> Vec<String> {
     let keys = |section: &str| -> Vec<String> {
         doc.get(section)
@@ -615,7 +547,6 @@ fn resources(doc: &Value) -> Vec<String> {
     out
 }
 
-/// compose's normalization of a directory name into a project name.
 fn normalize_project(s: &str) -> String {
     s.to_ascii_lowercase()
         .chars()
@@ -625,11 +556,6 @@ fn normalize_project(s: &str) -> String {
         .to_string()
 }
 
-/// The compose project of dockge stack `stack`. Dockge runs `docker compose`
-/// in `<stacks dir>/<stack>` without `-p`, so compose takes
-/// `COMPOSE_PROJECT_NAME` from the env files, then `name:`, then the
-/// normalized directory name. A value that is interpolated or not already a
-/// valid project name cannot be resolved here, and is refused.
 fn project_name(env: EnvFiles<'_>, doc: &Value, stack: &str) -> Result<String, String> {
     let from_env = match (env_project(env.stack), env.global) {
         (Some(v), _) => Some(v),
@@ -654,10 +580,6 @@ fn project_name(env: EnvFiles<'_>, doc: &Value, stack: &str) -> Result<String, S
     }
 }
 
-/// Write orca's ownership labels into `compose_yaml` for dockge stack
-/// `stack`, deployed with `env`. Unchanged input is returned byte-for-byte.
-/// An edit whose text would not read back as the intended document is
-/// undone and its resource reported unlabeled.
 pub fn label(
     compose_yaml: &str,
     stack: &str,
@@ -891,8 +813,6 @@ pub fn label(
     })
 }
 
-/// What dockge stack `stack`'s `compose_yaml` leaves without the labels
-/// [`label`] writes.
 pub fn audit(compose_yaml: &str, stack: &str, env: EnvFiles<'_>) -> Result<Coverage> {
     let doc = merged(&parse(compose_yaml)?)?;
     if !doc.is_mapping() {
@@ -948,8 +868,6 @@ pub fn audit(compose_yaml: &str, stack: &str, env: EnvFiles<'_>) -> Result<Cover
     Ok(out)
 }
 
-/// Line diff of `old` → `new`: unchanged lines prefixed `' '`, removed `-`,
-/// added `+`. Empty when equal.
 pub fn diff(old: &str, new: &str) -> String {
     if old == new {
         return String::new();
@@ -957,7 +875,6 @@ pub fn diff(old: &str, new: &str) -> String {
     let a: Vec<&str> = old.lines().collect();
     let b: Vec<&str> = new.lines().collect();
     let mut out = String::new();
-    // The LCS table is quadratic; past this, list the whole replacement.
     if a.len().saturating_mul(b.len()) > 4_000_000 {
         a.iter().for_each(|l| out.push_str(&format!("-{l}\n")));
         b.iter().for_each(|l| out.push_str(&format!("+{l}\n")));
@@ -1316,8 +1233,6 @@ mod tests {
         assert!(label("", "media", Previous::New, env("")).is_err());
     }
 
-    /// The input lines of a `diff` with no removals, i.e. the output with the
-    /// inserted lines taken out.
     fn kept(old: &str, new: &str) -> String {
         let d = diff(old, new);
         assert!(d.lines().all(|l| !l.starts_with('-')), "{d}");
